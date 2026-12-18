@@ -32,6 +32,7 @@
 #include <linux/sched.h>
 #include <linux/cpufreq.h>
 #include <linux/slab.h>
+#include <linux/delay.h>
 #include <dt-bindings/clock/qcom,cpucc-sm8150.h>
 
 #include <linux/sched/clock.h>
@@ -56,6 +57,28 @@
 #define FREQ_REG			0x110
 #define VOLT_REG			0x114
 #define CORE_DCVS_CTRL			0xbc
+
+/*
+ * The OSM register block is 0x1400 bytes and the cluster PLL registers
+ * are located at +0x700 inside it (e.g. 0x18323700 / 0x18325700 /
+ * 0x18325f00). Offset 0x0 is ENABLE_REG and must not be written with a
+ * PLL mode value.
+ */
+#define PLL_BASE_REG			0x700
+#define PLL_MODE_REG			(PLL_BASE_REG + 0x00)
+#define PLL_L_VAL_REG			(PLL_BASE_REG + 0x04)
+#define PLL_MODE_UPDATE			BIT(22)
+
+/*
+ * Overclock: replace the last (max) frequency entry of perfcl (cluster 2)
+ * and perfpcl (cluster 3). Cluster 1 (pwrcl) is left untouched.
+ *   perfcl  (cluster 2): 2.9760 GHz (lval 155 = 155 * 19.2 MHz)
+ *   perfpcl (cluster 3): 2.9568 GHz (lval 154 = 154 * 19.2 MHz)
+ */
+#define OC_CLUSTER_PERFCL		2
+#define OC_CLUSTER_PERFPCL		3
+#define OC_LVAL_PERFCL			155
+#define OC_LVAL_PERFPCL			154
 
 #define DCVS_PERF_STATE_DESIRED_REG_0	0x920
 #define DCVS_PERF_STATE_DESIRED_REG(n) \
@@ -94,6 +117,28 @@ static bool is_sm6150;
 static bool is_sdmmagpie;
 static bool is_trinket;
 static bool is_atoll;
+static bool is_sm8150;
+
+static bool is_oc_cluster(struct clk_osm *c)
+{
+	return is_sm8150 &&
+		(c->cluster_num == OC_CLUSTER_PERFCL ||
+		 c->cluster_num == OC_CLUSTER_PERFPCL);
+}
+
+static u32 oc_lval_for_cluster(struct clk_osm *c)
+{
+	if (c->cluster_num == OC_CLUSTER_PERFCL)
+		return OC_LVAL_PERFCL;
+	if (c->cluster_num == OC_CLUSTER_PERFPCL)
+		return OC_LVAL_PERFPCL;
+	return 0;
+}
+
+static unsigned long oc_rate_for_cluster(struct clk_osm *c)
+{
+	return XO_RATE * oc_lval_for_cluster(c);
+}
 
 static inline struct clk_osm *to_clk_osm(struct clk_hw *_hw)
 {
@@ -604,6 +649,25 @@ osm_cpufreq_target_index(struct cpufreq_policy *policy, unsigned int index)
 
 	osm_set_index(c, index, c->core_num);
 
+	{
+		struct clk_osm *parent = to_clk_osm(clk_hw_get_parent(&c->hw));
+
+		if (parent && is_oc_cluster(parent) &&
+		    policy->freq_table[index].frequency ==
+		    oc_rate_for_cluster(parent) / 1000) {
+			u32 mode;
+
+			clk_osm_write_reg(c, oc_lval_for_cluster(parent),
+					  PLL_L_VAL_REG);
+			mode = clk_osm_read_reg(c, PLL_MODE_REG);
+			clk_osm_write_reg(c, mode | PLL_MODE_UPDATE,
+					  PLL_MODE_REG);
+			udelay(10);
+			clk_osm_write_reg(c, mode & ~PLL_MODE_UPDATE,
+					  PLL_MODE_REG);
+		}
+	}
+
 	sec_smem_clk_osm_add_log_cpufreq(policy->cpu,
 				policy->freq_table[index].frequency, clk_hw_get_name(&c->hw));
 
@@ -696,6 +760,11 @@ static int osm_cpufreq_cpu_init(struct cpufreq_policy *policy)
 			if (prev->frequency == CPUFREQ_ENTRY_INVALID) {
 				prev->flags = CPUFREQ_BOOST_FREQ;
 				prev->frequency = prev->driver_data;
+			}
+
+			if (is_oc_cluster(parent)) {
+				prev->frequency = oc_rate_for_cluster(parent) / 1000;
+				prev->driver_data = oc_rate_for_cluster(parent) / 1000;
 			}
 
 			break;
@@ -972,6 +1041,9 @@ static int clk_osm_read_lut(struct platform_device *pdev, struct clk_osm *c)
 			j = i;
 	}
 
+	if (is_oc_cluster(c) && j > 0)
+		c->osm_table[j - 1].frequency = oc_rate_for_cluster(c);
+
 	osm_clks_init[c->cluster_num].rate_max = devm_kcalloc(&pdev->dev,
 						 j, sizeof(unsigned long),
 						       GFP_KERNEL);
@@ -1139,6 +1211,9 @@ static int clk_cpu_osm_driver_probe(struct platform_device *pdev)
 
 	is_atoll = of_device_is_compatible(pdev->dev.of_node,
 				"qcom,clk-cpu-osm-atoll");
+
+	is_sm8150 = of_device_is_compatible(pdev->dev.of_node,
+				"qcom,clk-cpu-osm");
 
 	if (is_sdmshrike)
 		clk_cpu_osm_driver_sdmshrike_fixup();
